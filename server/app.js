@@ -99,6 +99,7 @@ export class App {
     const result = compute(txs, this.#live(this.market.snapshot()), nyDate());
     for (const p of result.positions) p.ext = this.extended?.of(p.symbol, p.price) ?? null;
     const session = this.extended?.session() ?? null;
+    this.#logLive(result.positions, session);
     return {
       ...result,
       transactions: txs,
@@ -107,6 +108,20 @@ export class App {
       session,
       warnings,
     };
+  }
+
+  #loggedAt = 0;
+
+  /** Normal seans dışında açıkken arada bir hangi fiyatın gösterildiği günlüğe yazılır. */
+  #logLive(positions, session) {
+    if (!['pre', 'post', 'night'].includes(session) || Date.now() - this.#loggedAt < 5 * 60_000) return;
+    this.#loggedAt = Date.now();
+    const clock = (ms) => new Date(ms).toISOString().slice(11, 19);
+    const list = positions.map((p) => {
+      const t = this.extended.trade(p.symbol);
+      return `${p.symbol} ${p.price.toFixed(2)} ${t ? `(${t.session} ${clock(t.at)} UTC)` : '(seans dışı işlem yok)'}`;
+    });
+    console.log(`Canlı fiyat, ${session}: ${list.join(', ')}`);
   }
 
   /** Borsa normal seans dışında açıkken fiyatlar son işlemden okunur. */
