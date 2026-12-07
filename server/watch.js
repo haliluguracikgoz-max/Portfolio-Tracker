@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { HttpError } from './app.js';
 import { cnbc, number, quotesOf, quoteUrl } from './cnbc.js';
 import { getSetting, setSetting } from './db.js';
-import { extendedSource } from './extended.js';
+import { extendedSource, liveValue } from './extended.js';
 import { MarketError, normalizeSymbol, US_EXCHANGES, yahoo } from './market.js';
 
 const TTL = 30_000;
@@ -182,14 +182,35 @@ export class Watch {
     return { ...Object.fromEntries(Object.keys(DEFAULTS).map((list) => [list, view(this.#items(list))])), index: view(INDEXES) };
   }
 
-  /** Borsa kapalıyken ABD hisse, ETF ve endekslerinin seans dışı fiyatı. */
+  /**
+   * ABD hisse, ETF ve endeksleri: normal seans dışında borsa açıkken değer son işlemden okunur;
+   * borsa kapalıyken son seans dışı fiyat parantez içinde gösterilir.
+   */
   #ext(x) {
     const from = extendedSource(x);
-    const value = this.#quote(x.id)?.value;
+    const q = this.#quote(x.id);
+    const value = q?.value;
+    const day = from && value != null ? this.#extended?.tradingDay() : null;
+    if (day) return this.#live(from, q, day);
     const ext = from && this.#extended?.of(from.symbol, from.index ? null : value);
     if (!ext) return null;
     if (!from.index) return { ext };
     return value == null ? null : { ext: { ...ext, price: value * (1 + ext.pct), via: from.symbol } };
+  }
+
+  #live(from, q, day) {
+    const reg = this.#extended.regular(from.symbol);
+    if (!reg) return null;
+    const trade = this.#extended.trade(from.symbol);
+    const prev = q.change != null ? q.value - q.change : null;
+    if (!from.index) {
+      const r = liveValue({ value: q.value, prev, date: reg.date, at: reg.at }, trade, day);
+      return { ...quote(r.value, r.prev, q.delayed), live: trade?.session ?? null };
+    }
+    // Endeksin kendisi işlem görmez: izleyen fonun son kapanıştan bu yana hareketi endekse uygulanır.
+    const fund = liveValue({ value: reg.value, prev: null, date: reg.date, at: reg.at }, trade, day);
+    const value = q.value * (fund.value / reg.value);
+    return { ...quote(value, fund.date === reg.date ? prev : q.value, q.delayed), live: trade?.session ?? null, via: from.symbol };
   }
 
   #quote(id) {

@@ -7,7 +7,7 @@ import { fromCsv, toCsv } from '../server/csv.js';
 import { openDb } from '../server/db.js';
 import { LedgerError, validateLedger } from '../server/ledger.js';
 import { Market, MarketError, normalizeSymbol, parseChart, previousClose } from '../server/market.js';
-import { Extended, extendedSource } from '../server/extended.js';
+import { clockSession, Extended, extendedSource, liveValue, tradingDayOf } from '../server/extended.js';
 import { DEFAULTS, parseCnbc, parseSpark, Watch } from '../server/watch.js';
 import { addMonths, isDate, nyDate } from '../shared/dates.js';
 import { parseNumber } from '../shared/number.js';
@@ -544,6 +544,38 @@ test('piyasa paneli: sektör ETF listesi hazır gelir, sektör adı yalnızca or
   assert.equal((await watch.add('etf', 'yahoo:XLK')).etf.items.at(-1).name, 'XLK adı');
 });
 
+test('23/5 takvimi: seans saatleri ve işlem günü (New York saati)', () => {
+  const at = (iso) => clockSession(Date.parse(iso));
+  // Aralık: New York UTC-5.
+  assert.equal(at('2026-12-07T14:00:00Z'), 'pre', 'pazartesi 09:00');
+  assert.equal(at('2026-12-07T15:00:00Z'), 'regular');
+  assert.equal(at('2026-12-07T22:54:00Z'), 'post', 'pazartesi 17:54');
+  assert.equal(at('2026-12-08T01:30:00Z'), 'closed', 'pazartesi 20:30, günlük bir saatlik ara');
+  assert.equal(at('2026-12-08T02:00:00Z'), 'night', 'pazartesi 21:00');
+  assert.equal(at('2026-12-08T08:59:00Z'), 'night', 'salı 03:59');
+  assert.equal(at('2026-12-12T01:30:00Z'), 'closed', 'cuma 20:30');
+  assert.equal(at('2026-12-12T03:00:00Z'), 'closed', 'cuma 22:00');
+  assert.equal(at('2026-12-12T18:00:00Z'), 'closed', 'cumartesi');
+  assert.equal(at('2026-12-14T01:59:00Z'), 'closed', 'pazar 20:59');
+  assert.equal(at('2026-12-14T02:00:00Z'), 'night', 'pazar 21:00');
+  const day = (iso) => tradingDayOf(Date.parse(iso));
+  assert.equal(day('2026-12-07T22:54:00Z'), '2026-12-07', 'kapanış sonrası aynı gündür');
+  assert.equal(day('2026-12-08T02:00:00Z'), '2026-12-08', 'pazartesi gecesi salının seansıdır');
+  assert.equal(day('2026-12-08T06:00:00Z'), '2026-12-08');
+  assert.equal(day('2026-12-14T02:00:00Z'), '2026-12-14', 'pazar gecesi pazartesinin seansıdır');
+  assert.equal(day('2026-12-12T03:00:00Z'), '2026-12-14');
+});
+
+test('23/5: normal seans dışındaki değer ve önceki kapanış', () => {
+  const reg = { value: 100, prev: 90, date: '2026-12-07', at: Date.parse('2026-12-07T21:00:00Z') };
+  const trade = { price: 104, at: Date.parse('2026-12-08T02:30:00Z') };
+  assert.deepEqual(liveValue(reg, trade, null), reg, 'borsa kapalıyken dokunulmaz');
+  assert.deepEqual(liveValue(reg, { price: 102, at: Date.parse('2026-12-07T22:00:00Z') }, '2026-12-07'), { ...reg, value: 102 }, 'kapanış sonrası: önceki kapanış aynı');
+  assert.deepEqual(liveValue(reg, trade, '2026-12-08'), { ...reg, value: 104, prev: 100, date: '2026-12-08' }, 'gece seansı: dünkü kapanışa göre');
+  assert.deepEqual(liveValue(reg, null, '2026-12-08'), { ...reg, value: 100, prev: 100, date: '2026-12-08' }, 'işlem yoksa değişim sıfır');
+  assert.deepEqual(liveValue(reg, { price: 99, at: reg.at - 1 }, '2026-12-07'), reg, 'kapanıştan önceki işlem sayılmaz');
+});
+
 const extQuote = (symbol, last, lastTime, status, e = null, more = {}) => ({
   symbol, last, last_time: lastTime, curmktstatus: status, countryCode: 'US', type: 'STOCK',
   ExtendedMktQuote: e && { type: e[0], last: e[1], last_time: e[2] }, ...more,
@@ -562,8 +594,10 @@ function makeExtended(quotes, yahooQuotes = []) {
   });
   return { extended, src };
 }
+const sec = (iso) => Date.parse(iso) / 1000;
+const yq = (symbol, regularMarketPrice, regTime, marketState, more = {}) => ({ symbol, regularMarketPrice, regularMarketTime: sec(regTime), marketState, ...more });
 
-test('seans dışı fiyat: yalnızca borsa kapalıyken ve son seanstan sonraki işlem gösterilir', async (t) => {
+test('23/5: borsa açıkken fiyat son işlemden, kapalıyken parantez içinde', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T20:30:00Z') });
   const close = '2026-11-25T16:00:00.000-0500';
   const { extended, src } = makeExtended([
@@ -571,9 +605,12 @@ test('seans dışı fiyat: yalnızca borsa kapalıyken ve son seanstan sonraki i
     extQuote('AAPL', '350.00', close, 'REG_MKT'),
   ]);
   await extended.load(['AAPL']);
-  assert.deepEqual(src.calls, [['SPY']], 'borsa açıkken diğerleri hiç sorulmaz');
+  assert.deepEqual(src.calls, [['SPY']], 'normal seansta diğerleri hiç sorulmaz');
+  assert.equal(extended.session(), 'regular');
   assert.equal(extended.of('SPY'), null);
+  assert.equal(extended.tradingDay(), null);
 
+  // Kapanış sonrası: borsa açık, fiyat son işlem, değişim yine bir önceki kapanışa göre.
   t.mock.timers.setTime(Date.parse('2026-11-25T21:30:00Z'));
   const post = '2026-11-25T16:29:00.000-0500';
   src.quotes = [
@@ -583,12 +620,24 @@ test('seans dışı fiyat: yalnızca borsa kapalıyken ve son seanstan sonraki i
     extQuote('FUND', '10', '2026-11-25', 'POST_MKT', ['POST_MKT', '11', post], { type: 'FUND' }),
   ];
   await extended.load(['AAPL', 'BRK-B', 'FUND', 'YOK']);
+  assert.equal(extended.session(), 'post');
+  assert.equal(extended.of('AAPL'), null, 'borsa açıkken parantez yok');
+  const aapl = { price: 350, prevClose: 340, date: '2026-11-25', time: sec('2026-11-25T21:00:00Z') };
+  assert.deepEqual(extended.liveQuote('AAPL', aapl), { ...aapl, price: 353.5 });
+  const brk = { price: 500, prevClose: 495, date: '2026-11-25', time: sec('2026-11-25T21:00:00Z') };
+  assert.equal(extended.liveQuote('BRK-B', brk), brk, 'sabahki açılış öncesi işlem kapanıştan sonra eskidir');
+
+  // 20:00-21:00 arası kapalı: kapanış fiyatı ve parantez içinde son işlem.
+  t.mock.timers.setTime(Date.parse('2026-11-26T01:20:00Z'));
+  await extended.load(['AAPL', 'BRK-B', 'FUND', 'YOK']);
+  assert.equal(extended.session(), 'closed');
+  assert.equal(extended.liveQuote('AAPL', aapl), aapl);
   assert.deepEqual(extended.of('AAPL'), { price: 353.5, pct: 353.5 / 350 - 1, at: Date.parse('2026-11-25T21:29:00Z'), session: 'post' });
   near(extended.of('AAPL', 351).pct, 353.5 / 351 - 1);
-  assert.equal(extended.of('BRK-B'), null, 'sabahki açılış öncesi işlem kapanıştan sonra eskidir');
+  assert.equal(extended.of('BRK-B'), null);
   assert.deepEqual([extended.of('FUND'), extended.of('YOK')], [null, null]);
 
-  // Aradan geçen tatilden sonra, bir sonraki seansın açılış öncesi.
+  // Tatilden sonraki açılış öncesi: yeni işlem günü, önceki kapanış son normal seansın kapanışı.
   t.mock.timers.setTime(Date.parse('2026-11-27T10:00:00Z'));
   src.quotes = [
     extQuote('SPY', '715.00', close, 'PRE_MKT', ['PRE_MKT', '720.00', '2026-11-27T04:59:00.000-0500']),
@@ -596,61 +645,116 @@ test('seans dışı fiyat: yalnızca borsa kapalıyken ve son seanstan sonraki i
     extQuote('BRK.B', '500.00', close, 'PRE_MKT', ['PRE_MKT', '505.00', '2026-11-27T04:50:00.000-0500']),
   ];
   await extended.load(['AAPL', 'BRK-B']);
-  assert.equal(extended.of('BRK-B').session, 'pre');
+  assert.equal(extended.session(), 'pre');
+  assert.equal(extended.tradingDay(), '2026-11-27');
+  assert.deepEqual(extended.liveQuote('BRK-B', brk), { ...brk, price: 505, prevClose: 500, date: '2026-11-27' });
+  assert.deepEqual(extended.liveQuote('AAPL', aapl), { ...aapl, price: 353.5, prevClose: 350, date: '2026-11-27' });
+
+  // Tatil günü: saat seans gösterse de işlem yoksa borsa kapalıdır.
+  t.mock.timers.setTime(Date.parse('2026-11-26T15:00:00Z'));
+  src.quotes = [extQuote('SPY', '715.00', close, 'POST_MKT', ['POST_MKT', '716.43', post]), extQuote('AAPL', '350.00', close, 'POST_MKT', ['POST_MKT', '353.50', post])];
+  await extended.load(['AAPL'], { force: true });
+  assert.equal(extended.session(), 'closed');
   assert.equal(extended.of('AAPL').price, 353.5);
 
   // Servis kesilirse eski fiyat ekranda kalmaz.
   src.fail = true;
-  t.mock.timers.setTime(Date.parse('2026-11-27T10:06:00Z'));
+  t.mock.timers.setTime(Date.parse('2026-11-26T15:06:00Z'));
   await extended.load(['AAPL']);
+  assert.equal(extended.session(), null);
   assert.equal(extended.of('AAPL'), null);
+  assert.equal(extended.liveQuote('AAPL', aapl), aapl);
 });
 
-const sec = (iso) => Date.parse(iso) / 1000;
-const yq = (symbol, regularMarketPrice, regTime, marketState, more = {}) => ({ symbol, regularMarketPrice, regularMarketTime: sec(regTime), marketState, ...more });
-
-test('seans dışı fiyat: gece seansı Yahoo’dan gelir, en yeni geçerli işlem gösterilir', async (t) => {
-  // Şükran Günü gecesi: CNBC iki gün önceki kapanış sonrası fiyatında kalıyor.
+test('23/5: gece seansı Yahoo’dan gelir; ara saatte ve CNBC kesilince de doğru durum', async (t) => {
+  // Şükran Günü gecesi 20:35: günlük ara, borsa kapalı. CNBC iki gün önceki fiyatta ve saatsiz.
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-27T01:35:00Z') });
   const close = '2026-11-25T21:00:00Z';
-  const night = { overnightMarketPrice: 161.19, overnightMarketTime: sec('2026-11-27T01:35:00Z') };
   const { extended, src } = makeExtended([
     extQuote('SPY', '716.70', '2026-11-25', 'POST_MKT', ['POST_MKT', '720.43', '2026-11-25']),
     extQuote('BE', '152.89', '2026-11-25', 'POST_MKT', ['POST_MKT', '157.71', '2026-11-25']),
   ], [
-    yq('SPY', 716.7, close, 'OVERNIGHT', { postMarketPrice: 720.43, postMarketTime: sec('2026-11-26T00:59:51Z'), overnightMarketPrice: 724.36, overnightMarketTime: sec('2026-11-27T01:35:00Z') }),
-    yq('BE', 152.89, close, 'OVERNIGHT', { postMarketPrice: 157.71, postMarketTime: sec('2026-11-26T00:59:54Z'), ...night }),
-    // Gece seansında işlem görmeyen hisse: kapanış sonrası fiyatı kalır.
-    yq('AAA', 10, close, 'OVERNIGHT', { postMarketPrice: 10.5, postMarketTime: sec('2026-11-26T00:30:00Z'), preMarketPrice: 9, preMarketTime: sec('2026-11-25T13:00:00Z') }),
+    yq('SPY', 716.7, close, 'CLOSED', { postMarketPrice: 720.43, postMarketTime: sec('2026-11-26T00:59:51Z') }),
+    yq('BE', 152.89, close, 'CLOSED', { postMarketPrice: 157.71, postMarketTime: sec('2026-11-26T00:59:54Z') }),
+    yq('AAA', 10, close, 'CLOSED', { postMarketPrice: 10.5, postMarketTime: sec('2026-11-26T00:30:00Z'), preMarketPrice: 9, preMarketTime: sec('2026-11-25T13:00:00Z') }),
   ]);
   await extended.load(['BE', 'AAA']);
   assert.deepEqual(src.yahooCalls, [['SPY'], ['BE', 'AAA']]);
-  assert.deepEqual(extended.of('BE'), { price: 161.19, pct: 161.19 / 152.89 - 1, at: Date.parse('2026-11-27T01:35:00Z'), session: 'night' });
+  assert.equal(extended.session(), 'closed');
+  assert.equal(extended.of('BE').session, 'post');
   assert.equal(extended.of('AAA').session, 'post', 'kapanıştan önceki sabah işlemi sayılmaz');
   near(extended.of('AAA').pct, 0.05);
 
-  // Açılış öncesinde, gecenin son işleminden daha yeni olan sabah işlemi gösterilir.
-  t.mock.timers.setTime(Date.parse('2026-11-27T12:00:00Z'));
+  // 21:35: gece seansı açık, cuma gününün seansı.
+  t.mock.timers.setTime(Date.parse('2026-11-27T02:35:00Z'));
+  const night = { overnightMarketPrice: 161.19, overnightMarketTime: sec('2026-11-27T02:34:00Z') };
   src.yahoo = [
-    yq('SPY', 716.7, close, 'PRE'),
-    yq('BE', 152.89, close, 'PRE', { ...night, preMarketPrice: 162, preMarketTime: sec('2026-11-27T11:59:00Z') }),
+    yq('SPY', 716.7, close, 'OVERNIGHT', { overnightMarketPrice: 724.36, overnightMarketTime: sec('2026-11-27T02:34:30Z') }),
+    yq('BE', 152.89, close, 'OVERNIGHT', { postMarketPrice: 157.71, postMarketTime: sec('2026-11-26T00:59:54Z'), ...night }),
   ];
-  await extended.load(['BE']);
-  assert.equal(extended.of('BE').session, 'pre');
-  assert.equal(extended.of('BE').price, 162);
+  await extended.load(['BE', 'AAA']);
+  assert.equal(extended.session(), 'night');
+  assert.equal(extended.tradingDay(), '2026-11-27');
+  assert.equal(extended.of('BE'), null);
+  const be = { price: 152.89, prevClose: 156.41, date: '2026-11-25', time: sec(close) };
+  assert.deepEqual(extended.liveQuote('BE', be), { ...be, price: 161.19, prevClose: 152.89, date: '2026-11-27' });
+  assert.deepEqual(extended.regular('BE'), { value: 152.89, at: Date.parse(close), date: '2026-11-25' });
 
-  // CNBC kesilirse Yahoo tek başına yeter; seans açılınca hiçbir şey gösterilmez.
+  // CNBC kesilirse Yahoo tek başına yeter; normal seans başlayınca son işlem değil normal fiyat geçerli.
   src.fail = true;
   t.mock.timers.setTime(Date.parse('2026-11-27T12:06:00Z'));
+  src.yahoo = [yq('SPY', 716.7, close, 'PRE', { preMarketPrice: 721, preMarketTime: sec('2026-11-27T12:05:00Z') }), yq('BE', 152.89, close, 'PRE', { ...night, preMarketPrice: 162, preMarketTime: sec('2026-11-27T11:59:00Z') })];
   await extended.load(['BE']);
-  assert.equal(extended.of('BE').price, 162);
+  assert.equal(extended.session(), 'pre');
+  assert.equal(extended.liveQuote('BE', be).price, 162);
   src.yahoo = [yq('SPY', 717, '2026-11-27T14:40:00Z', 'REGULAR'), yq('BE', 155, '2026-11-27T14:40:00Z', 'REGULAR', night)];
   t.mock.timers.setTime(Date.parse('2026-11-27T14:41:00Z'));
   await extended.load(['BE']);
+  assert.equal(extended.session(), 'regular');
   assert.equal(extended.of('BE'), null);
+  assert.equal(extended.liveQuote('BE', be), be);
 });
 
-test('seans dışı fiyat: panelde yalnızca ABD hisse, ETF ve endekslerine eklenir', async () => {
+test('23/5: gece seansında portföyün günlük değişimi yeni işlem gününe göre', () => {
+  const bench = { ...BENCH };
+  const quotes = { A: { price: 60, prevClose: 50, date: '2026-01-07' } };
+  const s = compute([deposit('2026-01-02', 1000), buy('2026-01-02', 'A', 10, 50)],
+    market({ bench, closes: { A: { '2026-01-02': 50, '2026-01-05': 50, '2026-01-06': 50 } }, quotes }), '2026-01-06');
+  assert.equal(s.lastTradingDate, '2026-01-07');
+  assert.equal(s.history.at(-1).date, '2026-01-07');
+  near(s.summary.dayChange, 100);
+  near(s.positions[0].dayChange, 100);
+  near(s.positions[0].dayChangePct, 0.2);
+});
+
+test('23/5: panelde gece seansı fiyatı asıl değer olur, endeks fonla tahmin edilir', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-26T03:00:00Z') });
+  const close = '2026-11-25T21:00:00Z';
+  const { extended } = makeExtended([], [
+    yq('SPY', 700, close, 'OVERNIGHT', { overnightMarketPrice: 707, overnightMarketTime: sec('2026-11-26T02:59:00Z') }),
+    yq('QQQ', 630, close, 'OVERNIGHT', { overnightMarketPrice: 636.3, overnightMarketTime: sec('2026-11-26T02:58:00Z') }),
+  ]);
+  const { src } = makeWatch();
+  const watch = new Watch(openDb(':memory:'), {
+    getYahoo: async () => src.spark(), extended,
+    getCnbc: async () => ({ FormattedQuoteResult: { FormattedQuote: [{ symbol: '.SPX', last: '7,000.00', previous_day_closing: '6,900.00', realTime: 'true' }] } }),
+  });
+  const r = await watch.get();
+  const spx = r.index.items[0];
+  near(spx.value, 7070);
+  near(spx.changePct, 0.01, 1e-12);
+  assert.equal(spx.via, 'SPY');
+  assert.equal(spx.ext, undefined);
+  assert.equal(r.index.items[1].value, null, 'endeks değeri yoksa tahmin de yok');
+  const qqq = r.etf.items.find((x) => x.symbol === 'QQQ');
+  near(qqq.value, 636.3);
+  near(qqq.changePct, 0.01, 1e-12);
+  assert.equal(qqq.live, 'night');
+  assert.ok(r.other.items.every((x) => !x.ext && !x.live));
+});
+
+test('seans dışı fiyat: borsa kapalıyken panelde yalnızca ABD hisse, ETF ve endekslerine eklenir', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-26T01:30:00Z') });
   assert.equal(extendedSource({ id: 'yahoo:BTC-USD', unit: 'usd' }), null);
   assert.equal(extendedSource({ id: 'yahoo:GC=F', unit: 'usd' }), null);
   assert.equal(extendedSource({ id: 'yahoo:XU100.IS', unit: 'plain' }), null);

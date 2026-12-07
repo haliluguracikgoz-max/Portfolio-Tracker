@@ -96,15 +96,28 @@ export class App {
     const txs = this.txs.all();
     const held = [...new Set(txs.map((t) => t.symbol).filter(Boolean))];
     const [warnings] = await Promise.all([this.refresh(txs, force), this.extended?.load(held, { force })]);
-    const result = compute(txs, this.market.snapshot(), nyDate());
+    const result = compute(txs, this.#live(this.market.snapshot()), nyDate());
     for (const p of result.positions) p.ext = this.extended?.of(p.symbol, p.price) ?? null;
+    const session = this.extended?.session() ?? null;
     return {
       ...result,
       transactions: txs,
       asOf: Date.now(),
-      marketOpen: this.market.isOpen(),
+      marketOpen: session ? session !== 'closed' : this.market.isOpen(),
+      session,
       warnings,
     };
+  }
+
+  /** Borsa normal seans dışında açıkken fiyatlar son işlemden okunur. */
+  #live(snapshot) {
+    if (!this.extended) return snapshot;
+    const cache = new Map();
+    const quote = (s) => {
+      if (!cache.has(s)) cache.set(s, this.extended.liveQuote(s, snapshot.quote(s)));
+      return cache.get(s);
+    };
+    return { ...snapshot, quote };
   }
 
   #validate(txs) {
@@ -205,7 +218,7 @@ export class App {
     const splits = this.market.splits(symbol);
     return {
       info: this.market.info(symbol),
-      quote: this.market.quote(symbol),
+      quote: this.extended ? this.extended.liveQuote(symbol, this.market.quote(symbol)) : this.market.quote(symbol),
       ext: this.extended?.of(symbol, this.market.quote(symbol)?.price) ?? null,
       prices: this.market.closes(symbol),
       transactions: txs.map((t) => ({ ...t, factor: splitFactor(splits, t.date) })),

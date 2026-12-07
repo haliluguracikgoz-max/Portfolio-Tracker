@@ -37,7 +37,7 @@ const emptySummary = {
 export function compute(txs, market, today) {
   const days = groupByDate(txs.filter((t) => t.date <= today));
   const benchPoints = market.bench();
-  const lastTradingDate = benchPoints.at(-1)?.date ?? today;
+  let lastTradingDate = benchPoints.at(-1)?.date ?? today;
   if (!days.length) {
     return { summary: emptySummary, positions: [], closed: [], history: [], base: null, lastTradingDate, dividendSuggestions: [] };
   }
@@ -52,6 +52,12 @@ export function compute(txs, market, today) {
   const lastPaid = new Map();
 
   const calendar = benchPoints.filter((p) => p.date >= firstDate).map((p) => p.date);
+  // Gece seansı ve açılış öncesi bir sonraki işlem gününe aittir; o günün kapanışı henüz yoktur.
+  const liveDay = symbols.map((s) => market.quote(s)?.date).filter(Boolean).sort().at(-1);
+  if (liveDay && liveDay > lastTradingDate && liveDay > (calendar.at(-1) ?? '')) {
+    calendar.push(liveDay);
+    lastTradingDate = liveDay;
+  }
   // Hafta sonu ya da tatilde girilen son işlemler de görünsün.
   const extraDay = !calendar.length || lastTxDate > calendar.at(-1) ? lastTxDate : null;
   if (extraDay) calendar.push(extraDay);

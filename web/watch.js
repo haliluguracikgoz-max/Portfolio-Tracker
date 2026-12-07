@@ -91,7 +91,7 @@ export function createWatch({ toast }) {
         ? h('ul', null, items.map((x) => h('li', null,
           h('span', { class: 'watch-name', title: heading(list, x) }, LISTS[list].tickers || LISTS[list].symbolFirst ? h('a', { href: `#/hisse/${x.symbol}` }, heading(list, x)) : x.name),
           h('span', { class: 'watch-symbol' }, LISTS[list].symbolFirst ? x.name : x.symbol, x.delayed && h('span', { title: 'Yaklaşık 10 dakika gecikmeli' }, ' · gecikmeli')),
-          h('span', { class: 'watch-value' }, x.value == null ? '–' : f.watchValue(x)),
+          h('span', { class: 'watch-value', title: x.via ? `${x.via} fonunun hareketine göre yaklaşık` : null }, x.value == null ? '–' : f.watchValue(x)),
           h('span', { class: 'watch-change' }, change(x)),
           extPrice(x.ext, (value) => f.watchValue({ ...x, value })),
           editing && h('button', { class: 'watch-remove', 'data-key': x.id, 'aria-label': `${heading(list, x)}: çıkar`, onclick: () => remove(list, x) }, icon('close', 16)))))

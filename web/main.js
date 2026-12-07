@@ -561,6 +561,7 @@ function renderBars() {
   if (state) {
     bars.marketDot.className = state.marketOpen ? 'on' : '';
     bars.marketText.replaceChildren(h('span', { class: 'market-word' }, state.marketOpen ? 'Borsa açık ' : 'Borsa kapalı '), h('span', { class: 'muted' }, f.clock(state.asOf)));
+    bars.market.title = `${state.marketOpen && SESSION_NAME[state.session] ? `${SESSION_NAME[state.session]}. ` : ''}Veriler 60 saniyede bir yenilenir`;
   }
   bars.refresh.classList.toggle('busy', spinning);
   bars.theme.replaceChildren(icon(isDark() ? 'sun' : 'moon'));
